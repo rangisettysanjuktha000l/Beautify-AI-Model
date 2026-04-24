@@ -12,12 +12,22 @@ db.pragma('journal_mode = WAL');
 // Create users table if it doesn't exist
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    name        TEXT NOT NULL DEFAULT '',
-    email       TEXT NOT NULL UNIQUE,
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL DEFAULT '',
+    email         TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
-    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    reset_token   TEXT,
+    reset_token_expiry TEXT,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
   )
 `);
+
+// Ensure columns exist for existing databases
+try {
+  db.exec("ALTER TABLE users ADD COLUMN reset_token TEXT;");
+} catch (e) {}
+try {
+  db.exec("ALTER TABLE users ADD COLUMN reset_token_expiry TEXT;");
+} catch (e) {}
 
 module.exports = db;

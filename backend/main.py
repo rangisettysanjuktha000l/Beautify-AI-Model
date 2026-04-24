@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import subprocess
 import traceback
+import base64
 from pathlib import Path
 
 # Force UTF-8 encoding for standard output to avoid crashes on Windows with emojis
@@ -101,11 +102,11 @@ class ChatRequest(BaseModel):
 
 # ── Chat endpoint ─────────────────────────────────────────────────────
 @app.post("/chat")
-async def chat_endpoint(req: ChatRequest):
+async def chat_endpoint(req: ChatRequest, request: Request):
     """
     Proxies chat requests to local Ollama instance with streaming.
-    Adds a system prompt if not present to instruct the AI to act as a BeautifyAI assistant.
     """
+    print(f"[BeautifyAI] 📩 Received CHAT request from {request.client.host}")
     OLLAMA_URL = "http://localhost:11434/api/chat"
     OLLAMA_TAGS_URL = "http://localhost:11434/api/tags"
     
@@ -170,6 +171,7 @@ async def chat_endpoint(req: ChatRequest):
 # ── Main endpoint ─────────────────────────────────────────────────────
 @app.post("/beautify")
 async def beautify(
+    request: Request,
     image: UploadFile = File(...),
     intensity: float  = Form(0.5),
 ):
@@ -177,6 +179,9 @@ async def beautify(
     Accepts:
         image     — image file (multipart/form-data)
         intensity — float in [0.0, 1.0]   (default 0.5)
+    """
+    print(f"[BeautifyAI] 📩 Received BEAUTIFY request from {request.client.host}")
+    print(f"[BeautifyAI]    Image: {image.filename}, Intensity: {intensity}")
 
     Returns:
         The AI-beautified image on success.
@@ -208,25 +213,30 @@ async def beautify(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to save uploaded image: {exc}")
 
-    # ── Detect model ──────────────────────────────────────────────────
-    checkpoint = detect_checkpoint()
-    if checkpoint is None:
+    # ── Strict Checkpoint Path ─────────────────────────────────────────
+    # The requirement specifies: checkpoint/checkpoint_epoch_24.pth
+    # This path is relative to the MODEL_DIR where inference.py lives.
+    checkpoint_rel = Path("checkpoint/checkpoint_epoch_24.pth")
+    checkpoint = MODEL_DIR / checkpoint_rel
+    if not checkpoint.exists():
         # No model → return original immediately
-        print("[BeautifyAI] ⚠️  No model checkpoint found — returning original image.")
+        print(f"[BeautifyAI] ⚠️  Model checkpoint not found at {checkpoint} — returning original image.")
         return _fallback_response(
             input_path,
-            "No model checkpoint found in model/checkpoints/. Returning original image.",
+            f"Model checkpoint not found at {checkpoint_rel}. Returning original image.",
             cleanup=[output_path],
         )
 
     # ── Run inference via subprocess ──────────────────────────────────
+    # Using the EXACT command structure requested:
+    # python inference.py -i input.jpg -o output.jpg -intensity [val] -w checkpoint/checkpoint_epoch_24.pth
     cmd = [
-        sys.executable,           # same Python that runs this server
-        str(INFERENCE_SCRIPT),
-        "-i", str(input_path),
-        "-o", str(output_path),
-        "--intensity", str(intensity),
-        "-w", str(checkpoint),
+        sys.executable,
+        "inference.py",
+        "-i", str(input_path.absolute()),
+        "-o", str(output_path.absolute()),
+        "-intensity", str(intensity),
+        "-w", str(checkpoint_rel),
     ]
 
     print(f"[BeautifyAI] 🚀 Running: {' '.join(cmd)}")
@@ -257,7 +267,7 @@ async def beautify(
             raise RuntimeError("inference.py succeeded but output file is missing or empty.")
 
         # ── Success ───────────────────────────────────────────────────
-        print(f"[BeautifyAI] ✅ Inference succeeded → {output_path.name}")
+        print(f"[BeautifyAI] ✅ Inference succeeded. Output generated: {output_path.name}")
         return _success_response(input_path, output_path, intensity)
 
     except subprocess.TimeoutExpired:
@@ -280,54 +290,57 @@ async def beautify(
 
 # ── Helpers ───────────────────────────────────────────────────────────
 def _success_response(input_path: Path, output_path: Path, intensity: float):
-    """Return the AI-enhanced image and schedule temp file cleanup."""
-    media_type = _guess_media_type(output_path)
+    """Return the AI-enhanced image as base64 in a JSON response and cleanup."""
+    try:
+        with open(output_path, "rb") as f:
+            encoded_image = base64.b64encode(f.read()).decode('utf-8')
+        
+        # Determine MIME type for the data URI
+        mime_type = _guess_media_type(output_path)
+        image_data_uri = f"data:{mime_type};base64,{encoded_image}"
 
-    def cleanup():
         _safe_remove(input_path)
         _safe_remove(output_path)
 
-    response = FileResponse(
-        path=str(output_path),
-        media_type=media_type,
-        filename=f"beautified_{output_path.name}",
-        background=None,
-    )
-    response.headers["X-Beautify-Status"]  = "success"
-    response.headers["X-Beautify-Message"] = (
-        f"AI beautification applied at intensity {intensity:.2f}"
-    )
-
-    # Schedule cleanup after the response is fully sent
-    import asyncio
-    from starlette.background import BackgroundTask
-    response.background = BackgroundTask(cleanup)
-    return response
+        return JSONResponse(content={
+            "success": True,
+            "fallback": False,
+            "message": f"AI beautification applied at intensity {intensity:.2f}",
+            "image_url": image_data_uri,
+            "status": "success"
+        })
+    except Exception as e:
+        print(f"[BeautifyAI] Error in success response: {e}")
+        return _fallback_response(input_path, f"Error processing output: {str(e)}")
 
 
 def _fallback_response(input_path: Path, message: str, cleanup: Optional[List[Path]] = None):
-    """Return the original image with a fallback status header."""
-    media_type = _guess_media_type(input_path)
+    """Return the original image as base64 in a JSON response and cleanup."""
+    try:
+        with open(input_path, "rb") as f:
+            encoded_image = base64.b64encode(f.read()).decode('utf-8')
+        
+        mime_type = _guess_media_type(input_path)
+        image_data_uri = f"data:{mime_type};base64,{encoded_image}"
 
-    extra_files = cleanup or []
-
-    def do_cleanup():
         _safe_remove(input_path)
-        for p in extra_files:
-            _safe_remove(p)
+        if cleanup:
+            for p in cleanup:
+                _safe_remove(p)
 
-    from starlette.background import BackgroundTask
-
-    response = FileResponse(
-        path=str(input_path),
-        media_type=media_type,
-        filename=f"original_{input_path.name}",
-        background=None,
-    )
-    response.headers["X-Beautify-Status"]  = "fallback"
-    response.headers["X-Beautify-Message"] = message
-    response.background = BackgroundTask(do_cleanup)
-    return response
+        return JSONResponse(content={
+            "success": False,
+            "fallback": True,
+            "message": message,
+            "image_url": image_data_uri,
+            "status": "fallback"
+        })
+    except Exception as e:
+        print(f"[BeautifyAI] Fatal error in fallback response: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={"success": False, "fallback": True, "message": "Critical error serving fallback image."}
+        )
 
 
 def _guess_media_type(path: Path) -> str:
@@ -352,7 +365,8 @@ def _safe_remove(path: Path):
 # ── Entry point ───────────────────────────────────────────────────────
 if __name__ == "__main__":
     import uvicorn
-    print("\n🌸 BeautifyAI Inference Server")
+    print("\n🌸 BeautifyAI Inference Server (DEPRECATED - Use index.js instead)")
+    print("   ⚠️  All logic has been moved to the unified Express backend on port 3001.")
     print(f"   Checkpoints dir : {CHECKPOINTS_DIR}")
     print(f"   Inference script: {INFERENCE_SCRIPT}")
     checkpoint = detect_checkpoint()
@@ -360,5 +374,5 @@ if __name__ == "__main__":
         print(f"   Model loaded    : {checkpoint.name}")
     else:
         print("   ⚠️  No model found — will return fallback images until one is added.")
-    print("\n🚀 Starting on http://localhost:8000\n")
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False)
+    print("\n🚀 Starting on http://localhost:3001 (Unified Port)\n")
+    uvicorn.run("main:app", host="0.0.0.0", port=3001, reload=False)

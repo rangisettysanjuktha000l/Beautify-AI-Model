@@ -145,21 +145,22 @@ function LoginModal({ onClose, onLogin }) {
 
     setIsSendingReset(true);
     try {
-      await emailjs.send(
-        EMAILJS_SERVICE_ID,
-        EMAILJS_TEMPLATE_ID,
-        {
-          to_email: forgotEmail,
-          reset_link: `${window.location.origin}/reset-password`,
-          from_name: 'BeautifyAI',
-        },
-        EMAILJS_PUBLIC_KEY
-      );
-      showToast('Reset link sent! Check your inbox 📧');
-      setTimeout(() => { setView('login'); setForgotEmail(''); }, 2500);
+      const res = await fetch('/api/forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: forgotEmail.trim() }),
+      });
+      const data = await res.json();
+      
+      if (data.success) {
+        showToast('Reset link sent! Check your inbox 📧');
+        setTimeout(() => { setView('login'); setForgotEmail(''); }, 3000);
+      } else {
+        showToast(data.message || 'Failed to send reset link.');
+      }
     } catch (err) {
-      console.error('EmailJS error:', err);
-      showToast('Failed to send email. Please check your EmailJS setup.');
+      console.error('Forgot password error:', err);
+      showToast('Connection failed. Please try again later.');
     } finally {
       setIsSendingReset(false);
     }
@@ -1639,8 +1640,9 @@ function UploadPage({ onBack }) {
     }
   };
 
-  const handleEnhance = async () => {
+  const handleEnhance = async (retryCount = 0) => {
     if (!selectedFile) return;
+    console.log(`[BeautifyAI] 🚀 Firing BEAUTIFY request to /beautify (Intensity: ${intensity})`);
     setIsEnhancing(true);
     setErrorMsg('');
     setStatusMsg('');
@@ -1651,38 +1653,44 @@ function UploadPage({ onBack }) {
     formData.append('intensity', intensity.toString());
 
     try {
-      // Relative URL — proxied by Vite to http://localhost:8000/beautify
       const response = await fetch('/beautify', {
         method: 'POST',
         body: formData,
       });
 
       if (!response.ok) {
+        console.error(`[BeautifyAI] ❌ Backend returned error: ${response.status} ${response.statusText}`);
+        // Automatic one-time retry for server errors
+        if (retryCount < 1) {
+          console.log(`[BeautifyAI] 🔄 Retrying... (Attempt ${retryCount + 1})`);
+          return handleEnhance(retryCount + 1);
+        }
         const errText = await response.text().catch(() => '');
         throw new Error(errText || `Server returned ${response.status}`);
       }
 
-      // Read AI status from response headers
-      const xStatus  = response.headers.get('X-Beautify-Status')  || 'success';
-      const xMessage = response.headers.get('X-Beautify-Message') || '';
-
-      const blob             = await response.blob();
-      const enhancedImageUrl = URL.createObjectURL(blob);
-
-      setSelectedImage(enhancedImageUrl);
-      setEnhanced(true);
-      setStatusType(xStatus);   // 'success' or 'fallback'
-      setStatusMsg(xMessage);
-    } catch (error) {
-      // 7. Log the actual error internally for debugging
-      console.error('Error beautifying image (internal):', error);
+      const data = await response.json();
+      console.log("[BeautifyAI] ✅ Received response from backend:", data.status);
       
-      // 1-5. Implement graceful fallback behavior: return original image, don't show raw error
+      setSelectedImage(data.image_url);
+      setEnhanced(true);
+      setStatusType(data.status || (data.fallback ? 'fallback' : 'success'));
+      setStatusMsg(data.message || '');
+
+    } catch (error) {
+      console.error('[BeautifyAI] ❌ Fetch Error:', error);
+      
+      let friendlyMsg = 'Enhancement is temporarily unavailable. Showing your original image instead.';
+      if (error.message.includes('Failed to fetch') || error.message.includes('ECONNREFUSED')) {
+        friendlyMsg = 'Cannot connect to the AI server. Please make sure the backend is running (port 8000).';
+        setErrorMsg('Connection failed. Is the backend started?');
+      }
+      
+      // Implement graceful fallback behavior
       setSelectedImage(originalImage);
       setEnhanced(true);
       setStatusType('fallback');
-      setStatusMsg('Enhancement is temporarily unavailable, showing your original image instead.');
-      setErrorMsg(''); // 7. Hide technical errors from users
+      setStatusMsg(friendlyMsg);
     } finally {
       setIsEnhancing(false);
     }
@@ -1696,7 +1704,8 @@ function UploadPage({ onBack }) {
     const originalName = selectedFile ? selectedFile.name : 'image.jpg';
     const ext = originalName.lastIndexOf('.') !== -1 ? originalName.slice(originalName.lastIndexOf('.')) : '.jpg';
     const baseName = originalName.lastIndexOf('.') !== -1 ? originalName.slice(0, originalName.lastIndexOf('.')) : originalName;
-    link.download = `beautified_${baseName}${ext}`;
+    const prefix = statusType === 'fallback' ? 'original' : 'beautified';
+    link.download = `${prefix}_${baseName}${ext}`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -1749,11 +1758,15 @@ function UploadPage({ onBack }) {
       <main className="flex-1 flex flex-col items-center justify-center p-6">
         <div className="max-w-xl w-full bg-white rounded-3xl shadow-xl border border-slate-100 p-8 md:p-12 text-center">
           <h1 className="text-3xl md:text-4xl font-bold text-slate-900 mb-4" style={{ fontFamily: 'Outfit, sans-serif' }}>
-            {enhanced ? '✨ Enhancement Complete!' : selectedImage ? 'Your photo is ready' : 'Upload your photo'}
+            {enhanced 
+              ? (statusType === 'fallback' ? '⚠️ Enhancement Unavailable' : '✨ Enhancement Complete!') 
+              : selectedImage ? 'Your photo is ready' : 'Upload your photo'}
           </h1>
           <p className="text-slate-500 mb-8 max-w-sm mx-auto leading-relaxed">
             {enhanced
-              ? 'Your photo has been beautified. Download it below or choose another image.'
+              ? (statusType === 'fallback' 
+                  ? 'Model could not generate an enhanced image. Showing original image instead.' 
+                  : 'Your photo has been beautified. Download it below or choose another image.')
               : selectedImage
               ? 'Image selected! You can download it now, or click Enhance Now for AI beautification.'
               : 'Select an image to see the AI beautification in action. For best results, use a clear portrait photo.'}
@@ -1786,8 +1799,7 @@ function UploadPage({ onBack }) {
                 <img
                   src={selectedImage}
                   alt="Preview"
-                  className="w-64 h-64 object-cover"
-                  style={{ filter: enhanced ? `brightness(${1 + intensity * 0.12}) contrast(${1 + intensity * 0.08}) saturate(${1 + intensity * 0.2})` : 'none', transition: 'filter 0.6s ease' }}
+                  className="w-64 h-64 object-cover transition-all duration-500"
                 />
                 {enhanced && (
                   <div
@@ -1798,7 +1810,7 @@ function UploadPage({ onBack }) {
                     }}
                   >
                     <Sparkles className="w-3 h-3" />
-                    {statusType === 'fallback' ? 'Original (fallback)' : 'AI Enhanced'}
+                    {statusType === 'fallback' ? 'Original Image (Fallback)' : 'AI Enhanced'}
                   </div>
                 )}
               </div>
@@ -1843,17 +1855,21 @@ function UploadPage({ onBack }) {
                   onClick={handleDownload}
                   className="w-full py-4 px-6 rounded-2xl font-bold text-white flex items-center justify-center gap-3 transition-all duration-300 hover:-translate-y-1 active:scale-95"
                   style={{
-                    background: enhanced
+                    background: enhanced && statusType !== 'fallback'
                       ? 'linear-gradient(135deg, #7c3aed 0%, #4f46e5 50%, #2563eb 100%)'
+                      : enhanced && statusType === 'fallback'
+                      ? 'linear-gradient(135deg, #64748b 0%, #475569 100%)'
                       : 'linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%)',
-                    boxShadow: enhanced
+                    boxShadow: enhanced && statusType !== 'fallback'
                       ? '0 8px 30px rgba(124,58,237,0.45)'
                       : '0 6px 24px rgba(79,70,229,0.35)',
                     fontSize: '1.05rem',
                   }}
                 >
                   <Download className="w-5 h-5" />
-                  {enhanced ? 'Download Enhanced Image' : 'Download Image'}
+                  {enhanced 
+                    ? (statusType === 'fallback' ? 'Download Original Image' : 'Download Enhanced Image') 
+                    : 'Download Image'}
                 </button>
 
                 {/* Enhance / secondary row */}
@@ -1876,7 +1892,7 @@ function UploadPage({ onBack }) {
                     </button>
                   )}
 
-                  {enhanced && (
+                  {enhanced && statusType !== 'fallback' && (
                     <button
                       onClick={() => { setEnhanced(false); }}
                       className="flex-1 py-3.5 px-6 rounded-xl font-semibold text-violet-600 border-2 border-violet-300 hover:bg-violet-50 transition-colors flex items-center justify-center gap-2"
@@ -2096,12 +2112,132 @@ function ChatAssistant() {
 }
 
 /* ─────────────────────────────────────────────
+   Reset Password Page
+   Handles the /reset-password/:token route
+───────────────────────────────────────────── */
+function ResetPasswordPage({ token }) {
+  const [password, setPassword] = useState('');
+  const [confirmPwd, setConfirmPwd] = useState('');
+  const [showPwd, setShowPwd] = useState(false);
+  const [isResetting, setIsResetting] = useState(false);
+  const [status, setStatus] = useState({ type: '', message: '' });
+
+  const handleReset = async (e) => {
+    e.preventDefault();
+    if (password.length < 8) return setStatus({ type: 'error', message: 'Password must be at least 8 characters.' });
+    if (password !== confirmPwd) return setStatus({ type: 'error', message: 'Passwords do not match.' });
+
+    setIsResetting(true);
+    setStatus({ type: '', message: '' });
+
+    try {
+      const res = await fetch(`/api/reset-password/${token}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      const data = await res.json();
+
+      if (data.success) {
+        setStatus({ type: 'success', message: 'Password reset successful! Redirecting to login...' });
+        setTimeout(() => {
+          window.location.href = '/';
+        }, 3000);
+      } else {
+        setStatus({ type: 'error', message: data.message || 'Failed to reset password.' });
+      }
+    } catch (err) {
+      setStatus({ type: 'error', message: 'Connection error. Please try again.' });
+    } finally {
+      setIsResetting(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6 font-sans">
+      <div className="max-w-md w-full bg-white rounded-3xl shadow-2xl p-8 md:p-10 border border-slate-100">
+        <div className="flex items-center gap-2 mb-8 justify-center">
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-500 to-blue-500 flex items-center justify-center shadow-lg">
+            <Sparkles className="w-6 h-6 text-white" />
+          </div>
+          <span className="font-extrabold text-2xl text-slate-900" style={{ fontFamily: 'Outfit, sans-serif' }}>
+            Beautify<span className="text-violet-600">AI</span>
+          </span>
+        </div>
+
+        <h1 className="text-2xl font-bold text-slate-900 text-center mb-2" style={{ fontFamily: 'Outfit, sans-serif' }}>
+          Set New Password
+        </h1>
+        <p className="text-slate-500 text-center mb-8 text-sm">
+          Please enter a secure password for your account.
+        </p>
+
+        {status.message && (
+          <div className={`mb-6 p-4 rounded-xl text-sm font-medium ${status.type === 'success' ? 'bg-green-50 text-green-700 border border-green-100' : 'bg-red-50 text-red-700 border border-red-100'}`}>
+            {status.message}
+          </div>
+        )}
+
+        <form onSubmit={handleReset} className="flex flex-col gap-5">
+          <div className="relative">
+            <input
+              type={showPwd ? 'text' : 'password'}
+              value={password}
+              onChange={e => setPassword(e.target.value)}
+              placeholder="New password (min 8 chars)"
+              className="w-full bg-slate-50 border border-slate-200 focus:border-violet-500 rounded-xl px-4 py-3.5 outline-none transition-all"
+              required
+            />
+            <button
+              type="button"
+              onClick={() => setShowPwd(!showPwd)}
+              className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400"
+            >
+              {showPwd ? <X className="w-4 h-4" /> : <Shield className="w-4 h-4" />}
+            </button>
+          </div>
+
+          <input
+            type={showPwd ? 'text' : 'password'}
+            value={confirmPwd}
+            onChange={e => setConfirmPwd(e.target.value)}
+            placeholder="Confirm new password"
+            className="w-full bg-slate-50 border border-slate-200 focus:border-violet-500 rounded-xl px-4 py-3.5 outline-none transition-all"
+            required
+          />
+
+          <button
+            type="submit"
+            disabled={isResetting || status.type === 'success'}
+            className="w-full py-4 rounded-xl font-bold text-white bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-500 hover:to-blue-500 shadow-lg shadow-violet-500/25 transition-all active:scale-[0.98] disabled:opacity-70 flex items-center justify-center gap-2"
+          >
+            {isResetting ? <Loader2 className="w-5 h-5 animate-spin" /> : 'Update Password'}
+          </button>
+        </form>
+
+        <p className="mt-8 text-center text-sm text-slate-400">
+          Remembered your password? <a href="/" className="text-violet-600 font-semibold hover:underline">Back to login</a>
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/* ─────────────────────────────────────────────
    App Root
 ───────────────────────────────────────────── */
 export default function App() {
   const [currentHash, setCurrentHash] = useState(window.location.hash);
+  const [resetToken, setResetToken] = useState(null);
 
   useEffect(() => {
+    // Detect reset password route
+    const path = window.location.pathname;
+    if (path.startsWith('/reset-password/')) {
+      const token = path.split('/reset-password/')[1];
+      if (token) setResetToken(token);
+    }
+
     const handleHashChange = () => {
       setCurrentHash(window.location.hash);
     };
@@ -2116,18 +2252,21 @@ export default function App() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
+  if (resetToken) {
+    return <ResetPasswordPage token={resetToken} />;
+  }
+
   return (
     <>
       <div style={{ display: currentHash === '#upload-page' ? 'none' : 'block' }}>
         <div className="min-h-screen font-sans text-slate-900 bg-white selection:bg-violet-200">
           <Navbar />
           <ElevatedBeautySection />
-      <FeaturesSection />
-      <HowItWorksSection />
-      <TechnologySection />
-
-      <AboutSection />
-      <Footer />
+          <FeaturesSection />
+          <HowItWorksSection />
+          <TechnologySection />
+          <AboutSection />
+          <Footer />
         </div>
       </div>
       {currentHash === '#upload-page' && (

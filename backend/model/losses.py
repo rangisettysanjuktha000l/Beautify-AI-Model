@@ -1,227 +1,125 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torchvision.models as models
 
-# Try loading FaceNet
+# Try to use facenet_pytorch for Identity Loss if available
 try:
     from facenet_pytorch import InceptionResnetV1
-except:
-    InceptionResnetV1 = None
+except ImportError:
+    pass
 
-
-# =====================================
-# Non-Saturating GAN Loss
-# =====================================
 class NonSaturatingGANLoss(nn.Module):
-
+    """ Standard Non-Saturating Adversarial Loss """
     def __init__(self):
         super().__init__()
-
+        
     def d_loss(self, real_preds, fake_preds):
-
-        real_loss = F.softplus(-real_preds)
-        fake_loss = F.softplus(fake_preds)
-
+        real_loss = nn.functional.softplus(-real_preds)
+        fake_loss = nn.functional.softplus(fake_preds)
         return real_loss.mean() + fake_loss.mean()
 
     def g_loss(self, fake_preds):
+        return nn.functional.softplus(-fake_preds).mean()
 
-        return F.softplus(-fake_preds).mean()
-
-
-# =====================================
-# Perceptual Loss (VGG19)
-# =====================================
 class PerceptualLoss(nn.Module):
-
-    def __init__(self, device="cuda"):
+    """
+    Extracts features from an ImageNet-pretrained VGG19.
+    Penalizes stylistic and feature differences as opposed to pure pixels.
+    """
+    def __init__(self, device='cuda'):
         super().__init__()
-
-        vgg = models.vgg19(
-            weights=models.VGG19_Weights.IMAGENET1K_V1
-        ).features
-
-        # Use first 3 blocks
+        vgg = models.vgg19(weights=models.VGG19_Weights.IMAGENET1K_V1).features
         self.blocks = nn.ModuleList([
-            vgg[:4].eval(),
-            vgg[4:9].eval(),
-            vgg[9:18].eval()
-        ]).to(device)
-
+            vgg[:4].eval().to(device),
+            vgg[4:9].eval().to(device),
+            vgg[9:18].eval().to(device),
+            vgg[18:27].eval().to(device),
+            vgg[27:36].eval().to(device)
+        ])
         for p in self.parameters():
             p.requires_grad = False
-
+            
         self.criterion = nn.L1Loss()
+        # VGG requires standard ImageNet normalization
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1).to(device))
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1).to(device))
 
-        # VGG normalization
-        self.register_buffer(
-            "mean",
-            torch.tensor([0.485, 0.456, 0.406]).view(1,3,1,1)
-        )
-
-        self.register_buffer(
-            "std",
-            torch.tensor([0.229, 0.224, 0.225]).view(1,3,1,1)
-        )
-
-
-    def normalize(self, x):
-
+    def _normalize(self, x):
+        # We assume input is [-1, 1] coming from Generator
         x = (x + 1) / 2
         return (x - self.mean) / self.std
 
-
     def forward(self, input, target):
-
-        x = self.normalize(input)
-        y = self.normalize(target)
-
-        loss = 0
-
+        x = self._normalize(input)
+        y = self._normalize(target)
+        loss = 0.0
         for block in self.blocks:
-
             x = block(x)
             y = block(y)
-
             loss += self.criterion(x, y)
-
         return loss
 
-
-# =====================================
-# Identity Loss (FaceNet)
-# =====================================
 class IdentityLoss(nn.Module):
-
-    def __init__(self, device="cuda"):
+    """
+    Extracts high-level facial embeddings and calculates Cosine Distance.
+    Crucial to prevent the GAN from 'redrawing' an entirely different person.
+    """
+    def __init__(self, device='cuda'):
         super().__init__()
-
-        if InceptionResnetV1 is None:
-
-            print("facenet_pytorch not installed → identity loss disabled")
+        try:
+            # Requires `pip install facenet-pytorch`
+            self.net = InceptionResnetV1(pretrained='vggface2').eval().to(device)
+            for p in self.parameters():
+                p.requires_grad = False
+        except Exception as e:
             self.net = None
-
-        else:
-
-            try:
-
-                self.net = InceptionResnetV1(
-                    pretrained="vggface2"
-                ).eval().to(device)
-
-                for p in self.net.parameters():
-                    p.requires_grad = False
-
-            except:
-
-                print("FaceNet could not load → identity loss disabled")
-                self.net = None
-
-
+            print("ArcFace/InceptionResnet not loaded, Identity loss will be 0.")
+            
     def forward(self, input, target):
-
         if self.net is None:
-            return input.new_tensor(0.0)
-
-        # Convert [-1,1] → [0,1]
-        x = (input + 1) / 2
-        y = (target + 1) / 2
-
-        x = F.interpolate(
-            x,
-            size=(160,160),
-            mode="bilinear",
-            align_corners=False
-        )
-
-        y = F.interpolate(
-            y,
-            size=(160,160),
-            mode="bilinear",
-            align_corners=False
-        )
-
-        # Forward through FaceNet
+            return torch.tensor(0.0, device=input.device)
+            
+        # Network expects input around 160x160 centered face crop.
+        # For simplicity, we interpolate the whole 512x512 image here.
+        x = torch.nn.functional.interpolate(input, size=(160, 160), mode='bilinear')
+        y = torch.nn.functional.interpolate(target, size=(160, 160), mode='bilinear')
+        
         feat_x = self.net(x)
         feat_y = self.net(y)
+        
+        # 1 - Cosine Similarity = distance
+        return 1.0 - torch.nn.functional.cosine_similarity(feat_x, feat_y, dim=1).mean()
 
-        loss = 1 - F.cosine_similarity(
-            feat_x,
-            feat_y,
-            dim=1
-        ).mean()
-
-        return loss
-
-
-# =====================================
-# FiBGAN Loss Aggregator
-# =====================================
 class FiBGANLossAggregator(nn.Module):
-
-    def __init__(self, device="cuda"):
+    """ Combinator for the required Loss topologies specified """
+    def __init__(self, device='cuda'):
         super().__init__()
-
         self.adv_loss = NonSaturatingGANLoss()
-
         self.perceptual_loss = PerceptualLoss(device)
-
         self.identity_loss = IdentityLoss(device)
-
         self.l1_loss = nn.L1Loss()
-
-        # Loss weights
+        
+        # Hyperparameters controlling influence
         self.lambda_adv = 1.0
         self.lambda_perc = 1.0
-        self.lambda_id = 0.1
+        self.lambda_id = 0.5
         self.lambda_l1 = 10.0
-
-
-    # ==============================
-    # Discriminator Loss
-    # ==============================
+        
     def get_d_loss(self, real_preds, fake_preds):
+        loss_d = self.adv_loss.d_loss(real_preds, fake_preds)
+        return loss_d
 
-        return self.adv_loss.d_loss(
-            real_preds,
-            fake_preds
-        )
-
-
-    # ==============================
-    # Generator Loss
-    # ==============================
     def get_g_loss(self, fake_img, real_img, fake_preds):
-
-        # Multi-scale adversarial aggregation
-        adv_loss = 0
-
-        for pred in fake_preds:
-            adv_loss += self.adv_loss.g_loss(pred)
-
-        adv_loss *= self.lambda_adv
-
-        perc_loss = self.perceptual_loss(
-            fake_img,
-            real_img
-        ) * self.lambda_perc
-
-        id_loss = self.identity_loss(
-            fake_img,
-            real_img
-        ) * self.lambda_id
-
-        l1_loss = self.l1_loss(
-            fake_img,
-            real_img
-        ) * self.lambda_l1
-
-        total = adv_loss + perc_loss + id_loss + l1_loss
-
-        return total, {
-            "adv": adv_loss.item(),
-            "perc": perc_loss.item(),
-            "id": id_loss.item(),
-            "l1": l1_loss.item()
+        loss_g_adv = self.adv_loss.g_loss(fake_preds) * self.lambda_adv
+        loss_perc = self.perceptual_loss(fake_img, real_img) * self.lambda_perc
+        loss_id = self.identity_loss(fake_img, real_img) * self.lambda_id
+        loss_l1 = self.l1_loss(fake_img, real_img) * self.lambda_l1
+        
+        total_g_loss = loss_g_adv + loss_perc + loss_id + loss_l1
+        
+        return total_g_loss, {
+            'adv': loss_g_adv.item(),
+            'perc': loss_perc.item(),
+            'id': loss_id.item(),
+            'l1': loss_l1.item()
         }
